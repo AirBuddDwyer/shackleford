@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shackleford-audio",
+    "crates/shackleford-stem",
+    "crates/shackleford-dsp",
+    "crates/shackleford-rvc",
+    "crates/shackleford-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+ebur128 = "0.1"
+flacenc = "0.5"
+hound = "3.5"
+id3 = "1.17"
+mp3lame-encoder = "0.3"
+ndarray = "0.17"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "api-24", "load-dynamic", "cuda"] }
+rayon = "1.10"
+realfft = "3.5"
+rubato = "0.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+symphonia = { version = "0.5", features = ["all"] }
+toml = "0.8"
+ureq = { version = "2.12", features = ["json"] }
+libloading = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

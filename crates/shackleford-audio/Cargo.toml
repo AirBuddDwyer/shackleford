@@ -1,0 +1,13 @@
+[package]
+name = "shackleford-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flacenc.workspace = true
+hound.workspace = true
+realfft.workspace = true
+rubato.workspace = true
+sha2.workspace = true
+symphonia.workspace = true

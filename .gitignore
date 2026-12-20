@@ -1,0 +1,17 @@
+/target
+**/target
+*.onnx
+*.onnx.data
+*.engine
+*.ckpt
+*.pth
+*.index
+*.f32
+*.rvc.json
+*.wav
+*.flac
+*.mp3
+bench_out/
+__pycache__/
+*.pyc
+.DS_Store

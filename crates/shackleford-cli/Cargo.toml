@@ -1,0 +1,19 @@
+[package]
+name = "shackleford-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "shackleford"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shackleford-audio = { path = "../shackleford-audio" }
+shackleford-dsp = { path = "../shackleford-dsp" }
+shackleford-rvc = { path = "../shackleford-rvc" }
+shackleford-stem = { path = "../shackleford-stem" }
+ureq.workspace = true

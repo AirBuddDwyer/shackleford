@@ -1,0 +1,13 @@
+name = "MDX23C-InstVoc HQ 2"
+onnx = "mdx23c_instvoc_hq2_fp32.onnx"
+sample_rate = 44100
+num_channels = 2
+n_fft = 8192
+hop_length = 1024
+dim_f = 4096
+dim_t = 256
+default_overlap = 6
+stems = ["Vocals", "Instrumental"]
+# UVR5 default for HQ_2 (is_mdx_combine_stems=false): Vocals direct, Instrumental = mix - Vocals
+# Set false to use the model's direct 2nd stem output instead of mix subtraction.
+subtract_instrumental = false

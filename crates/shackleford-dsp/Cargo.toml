@@ -1,0 +1,13 @@
+[package]
+name = "shackleford-dsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ebur128.workspace = true
+id3.workspace = true
+mp3lame-encoder.workspace = true
+realfft.workspace = true
+serde.workspace = true
+shackleford-audio = { path = "../shackleford-audio" }

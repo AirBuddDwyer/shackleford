@@ -1,0 +1,15 @@
+[package]
+name = "shackleford-rvc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+rayon.workspace = true
+realfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shackleford-audio = { path = "../shackleford-audio" }
+shackleford-stem = { path = "../shackleford-stem" }

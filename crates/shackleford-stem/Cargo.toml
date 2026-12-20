@@ -1,0 +1,13 @@
+[package]
+name = "shackleford-stem"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libloading.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+serde.workspace = true
+shackleford-audio = { path = "../shackleford-audio" }
+toml.workspace = true
