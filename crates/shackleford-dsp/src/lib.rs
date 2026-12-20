@@ -195,6 +195,28 @@ pub fn mix_track(
     original_song: Option<&StereoAudio>,
     cfg: &MixConfig,
 ) -> Result<(StereoAudio, MixReport)> {
+    mix_track_with_backing_ref(
+        vocals,
+        instrumental,
+        reference_vocals,
+        backing_vocals,
+        None,
+        original_song,
+        cfg,
+    )
+}
+
+/// Same as `mix_track`, with optional `backing_reference` (original un-converted backing stem)
+/// used to soft-gate and band-level-match an RVC-converted backing track.
+pub fn mix_track_with_backing_ref(
+    vocals: &StereoAudio,
+    instrumental: &StereoAudio,
+    reference_vocals: Option<&StereoAudio>,
+    backing_vocals: Option<&StereoAudio>,
+    backing_reference: Option<&StereoAudio>,
+    original_song: Option<&StereoAudio>,
+    cfg: &MixConfig,
+) -> Result<(StereoAudio, MixReport)> {
     let t0 = Instant::now();
     let sr = instrumental.sample_rate as f64;
     let n = instrumental.len().min(vocals.len());
@@ -359,7 +381,33 @@ pub fn mix_track(
         let kn = n.min(bk.len());
         let mut bl: Vec<f64> = bk.channels[0][..kn].iter().map(|&s| s as f64).collect();
         let mut br: Vec<f64> = bk.channels[1][..kn].iter().map(|&s| s as f64).collect();
-        if sr > BACKING_LOWPASS_HZ * 2.05 {
+        if let Some(bref) = backing_reference {
+            // RVC-converted backing vocals: HPF + soft-gate dead air + band-level-match to original backing
+            let br_l: Vec<f64> = bref.channels[0][..kn.min(bref.len())].iter().map(|&s| s as f64).collect();
+            let br_r: Vec<f64> = bref.channels[1][..kn.min(bref.len())].iter().map(|&s| s as f64).collect();
+            let hpf = SosChain::new(vec![Biquad::highpass(90.0, 0.7071, sr)]);
+            bl = hpf.process(&bl);
+            br = hpf.process(&br);
+            if cfg.soft_gate {
+                let (gl, _) = reference_soft_gate(&bl, &br_l, sr, 38.0, 160.0, 16.0);
+                let (gr, _) = reference_soft_gate(&br, &br_r, sr, 38.0, 160.0, 16.0);
+                bl = gl;
+                br = gr;
+            }
+            let match_ch = |cur: &mut [f64], rf: &[f64]| {
+                let mr = active_mask(rf, sr, 40.0);
+                let mc = active_mask(cur, sr, 40.0);
+                let ref_b = band_active_rms(rf, sr, &mr);
+                let cur_b = band_active_rms(cur, sr, &mc).max(1e-9);
+                let gain = (ref_b / cur_b).clamp(0.15, 6.0);
+                for s in cur.iter_mut() {
+                    *s *= gain;
+                }
+            };
+            match_ch(&mut bl, &br_l);
+            match_ch(&mut br, &br_r);
+        } else if sr > BACKING_LOWPASS_HZ * 2.05 {
+            // Raw UVR backing stem: 14.5 kHz LPF to remove separation fizz
             let lpf = SosChain::butter4_lowpass(BACKING_LOWPASS_HZ, sr);
             bl = lpf.filtfilt(&bl);
             br = lpf.filtfilt(&br);

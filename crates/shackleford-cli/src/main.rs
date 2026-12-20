@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use shackleford_audio::{StereoAudio, decode_stereo, fingerprint_audio, sha256_file, write_flac, write_wav_f32, write_wav_i16};
-use shackleford_dsp::{MixConfig, MixPreset, master::write_mp3_320, mix_track, rider::{RiderConfig, ride_vocal}};
+use shackleford_dsp::{MixConfig, MixPreset, master::write_mp3_320, mix_track, mix_track_with_backing_ref, rider::{RiderConfig, ride_vocal}};
 use shackleford_rvc::{RvcConfig, convert_vocal, default_rvc_models_dir, resolve_voice};
 use shackleford_stem::Stemmer;
 
@@ -385,9 +385,17 @@ enum Command {
         #[arg(long)]
         stem_model: Option<PathBuf>,
 
-        /// Split vocals into lead + stereo backing/adlibs via UVR_MDXNET_KARA_2 (converts lead only, keeps stereo adlibs)
+        /// Split vocals into lead + stereo backing/adlibs via UVR_MDXNET_KARA_2 (converts lead only, keeps original stereo adlibs)
         #[arg(long)]
         split_backing: bool,
+
+        /// Convert backing vocals & adlibs through RVC too in true stereo L/R (implies --split-backing)
+        #[arg(long)]
+        convert_backing: bool,
+
+        /// Optional separate pitch shift (semitones) for converted backing vocals (default: same as --f0-up-key)
+        #[arg(long, allow_hyphen_values = true)]
+        backing_f0_up_key: Option<i32>,
 
         /// Karaoke lead/backing model manifest TOML path (default: auto-resolved models/uvr_mdxnet_kara_2.toml)
         #[arg(long)]
@@ -638,6 +646,8 @@ fn main() -> Result<()> {
             no_vault,
             stem_model,
             split_backing,
+            convert_backing,
+            backing_f0_up_key,
             karaoke_model,
             rvc_models_dir,
             keep_stems,
@@ -652,6 +662,7 @@ fn main() -> Result<()> {
                     std::fs::create_dir_all(parent)?;
                 }
             }
+            let split_backing = split_backing || convert_backing;
             let stem_model = stem_model.unwrap_or_else(default_stem_model_toml);
             let karaoke_model = karaoke_model.unwrap_or_else(default_karaoke_model_toml);
             let rvc_models_dir = rvc_models_dir.unwrap_or_else(default_rvc_models_dir);
@@ -863,6 +874,45 @@ fn main() -> Result<()> {
                 write_wav_i16(&conv_path, &conv_vocal)?;
             }
 
+            // Stage 2b (optional): Convert stereo backing/adlibs through RVC (L and R independently for true stereo!)
+            let mut conv_backing_opt: Option<StereoAudio> = None;
+            if convert_backing {
+                if let Some(ref orig_bk) = backing_opt {
+                    eprintln!("shackleford render: [2b] converting stereo backing & adlibs -> '{}' ...", resolved.name);
+                    let mut bk_cfg = rvc_cfg.clone();
+                    if let Some(k) = backing_f0_up_key {
+                        bk_cfg.f0_up_key = k;
+                    }
+                    let left_in = StereoAudio {
+                        channels: [orig_bk.channels[0].clone(), orig_bk.channels[0].clone()],
+                        sample_rate: orig_bk.sample_rate,
+                    };
+                    let right_in = StereoAudio {
+                        channels: [orig_bk.channels[1].clone(), orig_bk.channels[1].clone()],
+                        sample_rate: orig_bk.sample_rate,
+                    };
+                    let (bk_l, rep_l) = convert_vocal(&left_in, &resolved, &bk_cfg, Some(44100))?;
+                    bk_cfg.seed = bk_cfg.seed.wrapping_add(7919);
+                    let (bk_r, rep_r) = convert_vocal(&right_in, &resolved, &bk_cfg, Some(44100))?;
+                    let bn = bk_l.len().min(bk_r.len());
+                    let stereo_bk = StereoAudio {
+                        channels: [bk_l.channels[0][..bn].to_vec(), bk_r.channels[0][..bn].to_vec()],
+                        sample_rate: 44100,
+                    };
+                    eprintln!(
+                        "  backing RVC done in {:.2}s (L={:.1}s, R={:.1}s)",
+                        rep_l.total_secs + rep_r.total_secs,
+                        rep_l.total_secs,
+                        rep_r.total_secs
+                    );
+                    if keep_stems.is_some() {
+                        let bk_path = work_dir.join(format!("{base}_({} Backing).wav", resolved.name));
+                        write_wav_i16(&bk_path, &stereo_bk)?;
+                    }
+                    conv_backing_opt = Some(stereo_bk);
+                }
+            }
+
             // Stage 3: Pure-Rust DSP mixing, Vocal Rider & mastering
             eprintln!("shackleford render: [3/3] mixing & mastering ...");
             let mut mix_cfg = MixConfig::from_preset(preset.into());
@@ -884,11 +934,17 @@ fn main() -> Result<()> {
             if no_spectral_match {
                 mix_cfg.vocal_spectral_match = false;
             }
-            let (master, mix_rep) = mix_track(
+            let (bk_for_mix, bk_ref_for_mix) = if conv_backing_opt.is_some() {
+                (conv_backing_opt.as_ref(), backing_opt.as_ref())
+            } else {
+                (backing_opt.as_ref(), None)
+            };
+            let (master, mix_rep) = mix_track_with_backing_ref(
                 &conv_vocal,
                 &inst_stem,
                 Some(target_vocal_stem),
-                backing_opt.as_ref(),
+                bk_for_mix,
+                bk_ref_for_mix,
                 Some(&orig_audio),
                 &mix_cfg,
             )?;
