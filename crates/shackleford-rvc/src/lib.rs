@@ -258,19 +258,36 @@ pub fn resolve_voice(
     })
 }
 
+/// Fast 16-byte header peek: returns true iff `path` is a valid non-empty FAISS `IwFl` index (`ntotal > 0`).
+fn is_nonempty_faiss_index(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if &hdr[0..4] != b"IwFl" {
+        return false;
+    }
+    let ntotal = i64::from_le_bytes(hdr[8..16].try_into().unwrap_or([0; 8]));
+    ntotal > 0
+}
+
 fn find_matching_index(voice_stem: &str) -> Option<PathBuf> {
     let dir = default_rvc_dir().join("assets/indices");
     if !dir.is_dir() {
         return None;
     }
-    // 1. Exact stem match wins (matches rvc_stage.py)
+    // 1. Exact stem match wins if non-empty (matches rvc_stage.py::_nonempty_index)
     let exact = dir.join(format!("{voice_stem}.index"));
-    if exact.is_file() {
+    if exact.is_file() && is_nonempty_faiss_index(&exact) {
         return Some(exact);
     }
-    // 2. Case-insensitive substring fallback
+    // 2. Case-insensitive substring fallback, skipping empty (ntotal=0) leftover indices
     let needle = voice_stem.to_lowercase();
-    let mut best: Option<PathBuf> = None;
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
             let p = entry.path();
@@ -278,14 +295,14 @@ fn find_matching_index(voice_stem: &str) -> Option<PathBuf> {
                 continue;
             }
             if let Some(fname) = p.file_stem().and_then(|s| s.to_str()) {
-                if fname.to_lowercase().contains(&needle) {
-                    best = Some(p);
-                    break;
+                if fname.to_lowercase().contains(&needle) && is_nonempty_faiss_index(&p) {
+                    candidates.push(p);
                 }
             }
         }
     }
-    best
+    candidates.sort();
+    candidates.into_iter().next()
 }
 
 fn build_ort_session(onnx_path: &Path, force_cpu: bool) -> Result<(Session, &'static str)> {
