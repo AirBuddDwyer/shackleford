@@ -190,27 +190,27 @@ pub fn mix_track(
         None
     };
 
-    // 6. Dual gentle serial soft-knee compressors (-24 dB 3:1 -> -18 dB 2:1)
+    // 6. Dual gentle serial soft-knee compressors (body leveling + peak catch, preserving verse-to-chorus dynamics)
     v = compress_mono(
         &v,
         sr,
         CompConfig {
-            threshold_db: -24.0,
-            ratio: 3.0,
+            threshold_db: -19.0,
+            ratio: 2.2,
             attack_ms: 20.0,
             release_ms: 100.0,
-            knee_db: 4.0,
+            knee_db: 6.0,
         },
     );
     v = compress_mono(
         &v,
         sr,
         CompConfig {
-            threshold_db: -18.0,
+            threshold_db: -14.0,
             ratio: 2.0,
             attack_ms: 8.0,
             release_ms: 60.0,
-            knee_db: 2.0,
+            knee_db: 3.0,
         },
     );
 
@@ -288,7 +288,7 @@ pub fn mix_track(
         }
     }
 
-    // 14. Mix bus: normalize to -18 LUFS -> gentle 1.5:1 bus glue compressor
+    // 14. Mix bus: normalize to -18 LUFS -> gentle 1.5:1 peak glue compressor (leaves verses/bridges untouched)
     let pre_lufs = integrated_lufs(&mix_l, &mix_r, instrumental.sample_rate)?;
     let pre_gain = 10.0f64.powf((-18.0 - pre_lufs) / 20.0);
     for i in 0..n {
@@ -300,10 +300,10 @@ pub fn mix_track(
         &mix_r,
         sr,
         CompConfig {
-            threshold_db: -24.0,
+            threshold_db: -13.5,
             ratio: 1.5,
             attack_ms: 30.0,
-            release_ms: 250.0,
+            release_ms: 200.0,
             knee_db: 6.0,
         },
     );

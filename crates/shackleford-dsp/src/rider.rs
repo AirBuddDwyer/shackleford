@@ -45,8 +45,8 @@ impl Default for RiderConfig {
             lookahead_s: 0.06,
             gate_open_below_p95_db: 28.0,
             gate_close_below_p95_db: 34.0,
-            music_sensitivity: 0.20,
-            music_max_shift_db: 1.5,
+            music_sensitivity: 0.35,
+            music_max_shift_db: 3.0,
         }
     }
 }
