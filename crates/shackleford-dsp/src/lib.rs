@@ -18,7 +18,7 @@ use shackleford_audio::StereoAudio;
 
 use crate::deesser::{DeesserConfig, DeesserStats, deess_mono};
 use crate::dynamics::{
-    CompConfig, compress_mono, compress_stereo, duck_instrumental_mid_only, dynamic_presence_eq,
+    CompConfig, compress_mono, compress_stereo, duck_instrumental_mid_only, dynamic_harshness_tamer,
     parallel_tanh_saturation, reference_soft_gate,
 };
 use crate::filters::{Biquad, SosChain, moving_rms, percentile};
@@ -28,38 +28,113 @@ use crate::space::{build_space_bus, estimate_vocal_space};
 
 const BACKING_LOWPASS_HZ: f64 = 14500.0;
 
+/// Genre / voice mixing preset for `MixConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MixPreset {
+    /// Balanced default: keeps voice timbre natural, dynamic harsh-only taming, moderate space.
+    Natural,
+    /// Dry & upfront for R&B / hip-hop and warm baritones (+1.0 dB vocal, ~3% space, warm low-mids).
+    Rnb,
+    /// Lush adaptive reverb/delay space and smooth vocal polish for pop / ballads / rock.
+    Pop,
+    /// Extra upper-mid harshness control + vocal spectral match for shrill/nasal cartoon voices.
+    Cartoon,
+}
+
 #[derive(Debug, Clone)]
 pub struct MixConfig {
     /// Trim (dB) on top of automatic 300 Hz–3 kHz vocal-to-reference level match.
     pub vocal_gain_db: f64,
     /// Plate reverb send % (`None` = auto-estimate from original vocal stem).
     pub space_pct: Option<f64>,
-    /// Target master loudness LUFS (`None` = match original song clamped to [-14.0, -8.5] LUFS, else -11.0).
+    /// Target master loudness LUFS (`None` = match original song clamped to [-13.5, -10.0] LUFS, else -11.0).
     pub target_lufs: Option<f64>,
     /// Mid-only instrumental 1.5–4 kHz ducking depth (dB).
     pub duck_db: f64,
     /// Enable offline lookahead music-sidechained Vocal Rider.
     pub vocal_rider: bool,
-    /// Enable gentle vocal-bus spectral match (120 Hz–4.5 kHz, no HF grit boost).
+    /// Enable static vocal-bus spectral match (off by default so deep voices keep natural timbre).
     pub vocal_spectral_match: bool,
     /// Enable reference-guided soft artifact gate.
     pub soft_gate: bool,
     /// Optional Waves-parity mode: disable music sidechain on Vocal Rider.
     pub rider_no_sidechain: bool,
+    /// Corrective 280 Hz low-mid cut depth in dB (negative value, e.g. -1.0 dB).
+    pub mud_cut_db: f64,
+    /// Max cut (dB) for dynamic upper-mid harshness tamer (`1.2–5 kHz`, harsh moments only).
+    pub harsh_max_cut_db: f64,
+    /// Self-spike onset (dB above vocal's own median) for dynamic harshness tamer.
+    pub harsh_onset_db: f64,
+    /// Excess (dB above original vocal's ratio) before reference-triggered harshness taming engages.
+    pub harsh_ref_margin_db: f64,
+}
+
+impl MixConfig {
+    pub fn from_preset(preset: MixPreset) -> Self {
+        match preset {
+            MixPreset::Natural => Self {
+                vocal_gain_db: 0.0,
+                space_pct: None,
+                target_lufs: None,
+                duck_db: 1.5,
+                vocal_rider: true,
+                vocal_spectral_match: false,
+                soft_gate: true,
+                rider_no_sidechain: false,
+                mud_cut_db: -1.0,
+                harsh_max_cut_db: 4.5,
+                harsh_onset_db: 3.0,
+                harsh_ref_margin_db: 4.5,
+            },
+            MixPreset::Rnb => Self {
+                vocal_gain_db: 1.0,
+                space_pct: Some(3.0),
+                target_lufs: None,
+                duck_db: 1.5,
+                vocal_rider: true,
+                vocal_spectral_match: false,
+                soft_gate: true,
+                rider_no_sidechain: false,
+                mud_cut_db: -0.5,
+                harsh_max_cut_db: 4.0,
+                harsh_onset_db: 3.2,
+                harsh_ref_margin_db: 5.0,
+            },
+            MixPreset::Pop => Self {
+                vocal_gain_db: 0.0,
+                space_pct: None,
+                target_lufs: None,
+                duck_db: 1.8,
+                vocal_rider: true,
+                vocal_spectral_match: false,
+                soft_gate: true,
+                rider_no_sidechain: false,
+                mud_cut_db: -1.5,
+                harsh_max_cut_db: 4.5,
+                harsh_onset_db: 2.8,
+                harsh_ref_margin_db: 4.0,
+            },
+            MixPreset::Cartoon => Self {
+                vocal_gain_db: 0.0,
+                space_pct: None,
+                target_lufs: None,
+                duck_db: 1.5,
+                vocal_rider: true,
+                vocal_spectral_match: true,
+                soft_gate: true,
+                rider_no_sidechain: false,
+                mud_cut_db: -1.5,
+                harsh_max_cut_db: 6.0,
+                harsh_onset_db: 2.5,
+                harsh_ref_margin_db: 3.0,
+            },
+        }
+    }
 }
 
 impl Default for MixConfig {
     fn default() -> Self {
-        Self {
-            vocal_gain_db: 0.0,
-            space_pct: None,
-            target_lufs: None,
-            duck_db: 1.5,
-            vocal_rider: true,
-            vocal_spectral_match: true,
-            soft_gate: true,
-            rider_no_sidechain: false,
-        }
+        Self::from_preset(MixPreset::Natural)
     }
 }
 
@@ -165,10 +240,10 @@ pub fn mix_track(
         *s *= clip_gain;
     }
 
-    // 3. Corrective EQ (80 Hz 2-pole HPF + 280 Hz -2 dB Q=1.0 mud cut)
+    // 3. Corrective EQ (80 Hz 2-pole HPF + gentle 280 Hz Q=1.0 mud cleanup)
     let corr_eq = SosChain::new(vec![
         Biquad::highpass(80.0, 0.7071, sr),
-        Biquad::peaking(280.0, 1.0, -2.0, sr),
+        Biquad::peaking(280.0, 1.0, cfg.mud_cut_db, sr),
     ]);
     v = corr_eq.process(&v);
 
@@ -214,8 +289,15 @@ pub fn mix_track(
         },
     );
 
-    // 7. Dynamic presence EQ (2.5-4.5 kHz harshness control, max -3 dB)
-    let (v_dyneq, dyn_eq_max_cut_db, dyn_eq_active_pct) = dynamic_presence_eq(&v, sr, 3.0);
+    // 7. Dynamic upper-mid harshness tamer (1.2–5 kHz, harsh moments only — never touches < 1 kHz warmth!)
+    let (v_dyneq, dyn_eq_max_cut_db, dyn_eq_active_pct) = dynamic_harshness_tamer(
+        &v,
+        ref_mono.as_deref(),
+        sr,
+        cfg.harsh_max_cut_db,
+        cfg.harsh_onset_db,
+        cfg.harsh_ref_margin_db,
+    );
     v = v_dyneq;
 
     // 8. Gentle vocal-bus spectral match to original lead (120 Hz-4.5 kHz, NO HF grit boost!)
@@ -404,5 +486,32 @@ mod tests {
         let max_p = ol.iter().chain(&or).map(|v| v.abs()).fold(0.0, f64::max);
         assert!(max_p <= ceil, "peak {max_p} exceeded ceiling {ceil}");
         assert!(gr > 4.0, "expected >4 dB gain reduction, got {gr}");
+    }
+
+    #[test]
+    fn harshness_tamer_spares_warm_body_and_cuts_harsh_spikes() {
+        let sr = 44100.0;
+        let n = (sr * 3.0) as usize;
+        // 3s steady warm 350 Hz body + harsh 2 kHz burst ONLY during middle second (1s..2s)
+        let mut x = vec![0.0; n];
+        for i in 0..n {
+            let t = i as f64 / sr;
+            let body = 0.25 * (2.0 * PI * 350.0 * t).sin();
+            let harsh = if t >= 1.0 && t < 2.0 {
+                0.35 * (2.0 * PI * 2000.0 * t).sin()
+            } else {
+                0.02 * (2.0 * PI * 2000.0 * t).sin()
+            };
+            x[i] = body + harsh;
+        }
+        let (out, max_cut, active_pct) = dynamic_harshness_tamer(&x, None, sr, 5.0, 3.0, 99.0);
+        // Should engage during the harsh middle second (~30-40%), NOT the warm first/last seconds!
+        assert!(max_cut > 2.0, "expected >2 dB cut on harsh burst, got {max_cut}");
+        assert!(active_pct > 20.0 && active_pct < 55.0, "unexpected active_pct: {active_pct}");
+        // Warm first second (0.2s..0.8s) must be virtually untouched
+        let s0 = (0.2 * sr) as usize;
+        let s1 = (0.8 * sr) as usize;
+        let warm_diff: f64 = (s0..s1).map(|i| (out[i] - x[i]).abs()).fold(0.0, f64::max);
+        assert!(warm_diff < 0.01, "warm section altered by {warm_diff}");
     }
 }

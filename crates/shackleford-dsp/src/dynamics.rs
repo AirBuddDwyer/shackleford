@@ -138,60 +138,111 @@ pub fn compress_stereo(l: &[f64], r: &[f64], sr: f64, cfg: CompConfig) -> (Vec<f
     (ol, or)
 }
 
-/// Dynamic EQ: tames 2.5–4.5 kHz RVC harshness up to `max_cut_db` only when it pokes >2 dB above its median share.
-pub fn dynamic_presence_eq(v: &[f64], sr: f64, max_cut_db: f64) -> (Vec<f64>, f64, f64) {
+/// Reference-aware dynamic upper-mid harshness tamer (`1.2–2.5 kHz` honk + `2.5–5.0 kHz` shrillness).
+///
+/// Never touches `< 1 kHz` so warm/baritone voices keep full chest weight. Smoothly ducks only
+/// genuinely harsh syllables (either spiking `> onset_db` above the vocal's own median, or exceeding
+/// the original reference vocal's band-to-body ratio by `> ref_margin_db`), leaving normal lines raw.
+pub fn dynamic_harshness_tamer(
+    v: &[f64],
+    ref_vox: Option<&[f64]>,
+    sr: f64,
+    max_cut_db: f64,
+    onset_db: f64,
+    ref_margin_db: f64,
+) -> (Vec<f64>, f64, f64) {
     let n = v.len();
     let ctl = ((0.01 * sr).round() as usize).max(1);
     let nf = n / ctl;
-    if nf == 0 {
+    if nf == 0 || max_cut_db <= 0.0 {
         return (v.to_vec(), 0.0, 0.0);
     }
-    let bp = SosChain::bandpass_4(2500.0, 4500.0, sr);
-    let hb = bp.filtfilt(v);
 
-    let mut eb = vec![0.0; nf];
-    let mut ev = vec![0.0; nf];
-    let mut ratio = vec![0.0; nf];
-    for f in 0..nf {
-        let s0 = f * ctl;
-        let mut pb = 0.0;
-        let mut pv = 0.0;
-        for k in 0..ctl {
-            pb += hb[s0 + k] * hb[s0 + k];
-            pv += v[s0 + k] * v[s0 + k];
+    let frame_rms_db = |sig: &[f64]| -> Vec<f64> {
+        let m = sig.len().min(nf * ctl) / ctl;
+        let mut out = vec![-120.0; nf];
+        for f in 0..m {
+            let s0 = f * ctl;
+            let mut p = 0.0;
+            for k in 0..ctl {
+                let s = sig[s0 + k];
+                p += s * s;
+            }
+            out[f] = 20.0 * ((p / ctl as f64).sqrt() + 1e-9).log10();
         }
-        eb[f] = (pb / ctl as f64).sqrt() + 1e-9;
-        ev[f] = (pv / ctl as f64).sqrt() + 1e-9;
-        ratio[f] = 20.0 * (eb[f] / ev[f]).log10();
-    }
-
-    let live_th = percentile(&ev, 95.0) * 0.03;
-    let live_ratios: Vec<f64> = ratio
-        .iter()
-        .zip(&ev)
-        .filter_map(|(&r, &e)| if e > live_th { Some(r) } else { None })
-        .collect();
-    let base = if live_ratios.is_empty() {
-        0.0
-    } else {
-        percentile(&live_ratios, 50.0)
+        out
     };
 
-    let raw_cut: Vec<f64> = (0..nf)
-        .map(|f| {
-            if ev[f] > live_th {
-                ((ratio[f] - base - 2.0) * 0.7).clamp(0.0, max_cut_db)
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    let cut = smooth_envelope(&raw_cut, 100.0, 10.0, 150.0);
+    // Vocal body reference (150–1000 Hz) + two harsh upper-mid sub-bands
+    let bp_body = SosChain::bandpass_4(150.0, 1000.0, sr);
+    let bp_honk = SosChain::bandpass_4(1200.0, 2500.0, sr);
+    let bp_bite = SosChain::bandpass_4(2500.0, 5000.0, sr);
+
+    let v_body_sig = bp_body.filtfilt(v);
+    let v_honk_sig = bp_honk.filtfilt(v);
+    let v_bite_sig = bp_bite.filtfilt(v);
+
+    let v_all_db = frame_rms_db(v);
+    let v_body_db = frame_rms_db(&v_body_sig);
+    let v_honk_db = frame_rms_db(&v_honk_sig);
+    let v_bite_db = frame_rms_db(&v_bite_sig);
+
+    let live_th_db = percentile(&v_all_db, 95.0) - 28.0;
+
+    // Optional reference vocal band-to-body ratios (smoothed 80 ms so transient mismatches don't trigger)
+    let ref_ratios = ref_vox.filter(|r| r.len() >= ctl * 4).map(|r| {
+        let r_slice = &r[..r.len().min(n)];
+        let rb = frame_rms_db(&bp_body.filtfilt(r_slice));
+        let rh = frame_rms_db(&bp_honk.filtfilt(r_slice));
+        let rbi = frame_rms_db(&bp_bite.filtfilt(r_slice));
+        let ra = frame_rms_db(r_slice);
+        let r_live_th = percentile(&ra, 95.0) - 28.0;
+        let honk_r: Vec<f64> = (0..nf).map(|f| rh[f] - rb[f]).collect();
+        let bite_r: Vec<f64> = (0..nf).map(|f| rbi[f] - rb[f]).collect();
+        (
+            smooth_envelope(&honk_r, 100.0, 40.0, 80.0),
+            smooth_envelope(&bite_r, 100.0, 40.0, 80.0),
+            ra,
+            r_live_th,
+        )
+    });
+
+    let compute_band_cut = |band_db: &[f64], ref_band: Option<&[f64]>| -> Vec<f64> {
+        let ratio: Vec<f64> = (0..nf).map(|f| band_db[f] - v_body_db[f]).collect();
+        let live_ratios: Vec<f64> = (0..nf)
+            .filter_map(|f| if v_all_db[f] > live_th_db { Some(ratio[f]) } else { None })
+            .collect();
+        let med = if live_ratios.is_empty() {
+            0.0
+        } else {
+            percentile(&live_ratios, 50.0)
+        };
+        let raw: Vec<f64> = (0..nf)
+            .map(|f| {
+                if v_all_db[f] <= live_th_db {
+                    return 0.0;
+                }
+                let self_ex = (ratio[f] - med - onset_db).max(0.0);
+                let ref_ex = match (ref_band, &ref_ratios) {
+                    (Some(rb), Some((_, _, ra, r_th))) if ra[f] > *r_th => {
+                        (ratio[f] - rb[f] - ref_margin_db).max(0.0)
+                    }
+                    _ => 0.0,
+                };
+                (self_ex.max(ref_ex) * 0.65).clamp(0.0, max_cut_db)
+            })
+            .collect();
+        smooth_envelope(&raw, 100.0, 12.0, 120.0)
+    };
+
+    let cut_honk = compute_band_cut(&v_honk_db, ref_ratios.as_ref().map(|x| x.0.as_slice()));
+    let cut_bite = compute_band_cut(&v_bite_db, ref_ratios.as_ref().map(|x| x.1.as_slice()));
 
     let mut out = vec![0.0; n];
     let mut max_c = 0.0f64;
     let mut active = 0usize;
-    for &c in &cut {
+    for f in 0..nf {
+        let c = cut_honk[f].max(cut_bite[f]);
         if c > max_c {
             max_c = c;
         }
@@ -201,8 +252,9 @@ pub fn dynamic_presence_eq(v: &[f64], sr: f64, max_cut_db: f64) -> (Vec<f64>, f6
     }
     for i in 0..n {
         let fi = (i / ctl).min(nf - 1);
-        let g = 10.0f64.powf(-cut[fi] / 20.0);
-        out[i] = v[i] + hb[i] * (g - 1.0);
+        let gh = 10.0f64.powf(-cut_honk[fi] / 20.0);
+        let gb = 10.0f64.powf(-cut_bite[fi] / 20.0);
+        out[i] = v[i] + v_honk_sig[i] * (gh - 1.0) + v_bite_sig[i] * (gb - 1.0);
     }
 
     (
@@ -210,6 +262,11 @@ pub fn dynamic_presence_eq(v: &[f64], sr: f64, max_cut_db: f64) -> (Vec<f64>, f6
         (max_c * 100.0).round() / 100.0,
         ((active as f64 / nf as f64) * 1000.0).round() / 10.0,
     )
+}
+
+/// Legacy single-band dynamic presence EQ wrapper (kept for compatibility).
+pub fn dynamic_presence_eq(v: &[f64], sr: f64, max_cut_db: f64) -> (Vec<f64>, f64, f64) {
+    dynamic_harshness_tamer(v, None, sr, max_cut_db, 3.0, 99.0)
 }
 
 /// 25% parallel tanh saturation (adds warmth & density without audible distortion).

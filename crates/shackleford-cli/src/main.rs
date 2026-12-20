@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use shackleford_audio::{StereoAudio, decode_stereo, fingerprint_audio, sha256_file, write_flac, write_wav_f32, write_wav_i16};
-use shackleford_dsp::{MixConfig, master::write_mp3_320, mix_track, rider::{RiderConfig, ride_vocal}};
+use shackleford_dsp::{MixConfig, MixPreset, master::write_mp3_320, mix_track, rider::{RiderConfig, ride_vocal}};
 use shackleford_rvc::{RvcConfig, convert_vocal, default_rvc_models_dir, resolve_voice};
 use shackleford_stem::Stemmer;
 
@@ -43,6 +43,30 @@ enum OutFormat {
     Flac,
     Wav16,
     Wav32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliPreset {
+    /// Balanced default: keeps voice timbre natural, dynamic harsh-only taming
+    Natural,
+    /// Dry & upfront for R&B / hip-hop and baritones (+1 dB vocal, ~3% space)
+    #[value(alias = "hiphop")]
+    Rnb,
+    /// Lush adaptive reverb/delay for pop / ballads / rock
+    Pop,
+    /// Extra upper-mid harshness taming + vocal spectral match for shrill cartoon voices
+    Cartoon,
+}
+
+impl From<CliPreset> for MixPreset {
+    fn from(p: CliPreset) -> Self {
+        match p {
+            CliPreset::Natural => MixPreset::Natural,
+            CliPreset::Rnb => MixPreset::Rnb,
+            CliPreset::Pop => MixPreset::Pop,
+            CliPreset::Cartoon => MixPreset::Cartoon,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -150,27 +174,35 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
 
-        /// Vocal level trim (dB) on top of automatic 300 Hz-3 kHz band match
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        vocal_gain_db: f64,
+        /// Mix preset (natural, rnb/hiphop, pop, cartoon); individual flags override preset defaults
+        #[arg(long, value_enum, default_value_t = CliPreset::Natural)]
+        preset: CliPreset,
 
-        /// Reverb/delay space send % (default: auto-estimated from original vocal)
+        /// Vocal level trim (dB) on top of automatic 300 Hz-3 kHz band match (overrides preset)
+        #[arg(long, allow_hyphen_values = true)]
+        vocal_gain_db: Option<f64>,
+
+        /// Reverb/delay space send % (default: preset/auto-estimated from original vocal)
         #[arg(long)]
         space: Option<f64>,
 
-        /// Target loudness in LUFS (default: match original song clamped to [-14, -8.5], else -11.0)
+        /// Target loudness in LUFS (default: match original song clamped to [-13.5, -10.0], else -11.0)
         #[arg(long, allow_hyphen_values = true)]
         target_lufs: Option<f64>,
 
         /// Mid-only instrumental 1.5-4 kHz ducking depth (dB)
-        #[arg(long, default_value_t = 1.5)]
-        duck_db: f64,
+        #[arg(long)]
+        duck_db: Option<f64>,
 
         /// Disable offline Vocal Rider
         #[arg(long)]
         no_vocal_rider: bool,
 
-        /// Disable vocal-bus spectral match
+        /// Force-enable static vocal-bus spectral match (default: off except in --preset cartoon)
+        #[arg(long)]
+        spectral_match: bool,
+
+        /// Force-disable static vocal-bus spectral match
         #[arg(long)]
         no_spectral_match: bool,
 
@@ -293,11 +325,15 @@ enum Command {
         #[arg(long)]
         f0_floor: Option<f32>,
 
-        /// Vocal trim (dB) on top of automatic band match
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        vocal_gain_db: f64,
+        /// Mix preset (natural, rnb/hiphop, pop, cartoon); individual flags override preset defaults
+        #[arg(long, value_enum, default_value_t = CliPreset::Natural)]
+        preset: CliPreset,
 
-        /// Reverb/delay space send % (default: auto-estimated from original vocal)
+        /// Vocal trim (dB) on top of automatic band match (overrides preset)
+        #[arg(long, allow_hyphen_values = true)]
+        vocal_gain_db: Option<f64>,
+
+        /// Reverb/delay space send % (default: preset/auto-estimated from original vocal)
         #[arg(long)]
         space: Option<f64>,
 
@@ -306,8 +342,16 @@ enum Command {
         target_lufs: Option<f64>,
 
         /// Mid-only instrumental 1.5-4 kHz ducking depth (dB)
-        #[arg(long, default_value_t = 1.5)]
-        duck_db: f64,
+        #[arg(long)]
+        duck_db: Option<f64>,
+
+        /// Force-enable static vocal-bus spectral match (default: off except in --preset cartoon)
+        #[arg(long)]
+        spectral_match: bool,
+
+        /// Force-disable static vocal-bus spectral match
+        #[arg(long)]
+        no_spectral_match: bool,
 
         /// Strickland vault URL (default: http://10.10.69.3:8765)
         #[arg(long, env = "STRICKLAND_VAULT", default_value = vault::DEFAULT_VAULT_URL)]
@@ -407,11 +451,13 @@ fn main() -> Result<()> {
             backing_vocals,
             original,
             output,
+            preset,
             vocal_gain_db,
             space,
             target_lufs,
             duck_db,
             no_vocal_rider,
+            spectral_match,
             no_spectral_match,
             no_soft_gate,
             artist,
@@ -438,16 +484,31 @@ fn main() -> Result<()> {
                 None => None,
             };
 
-            let cfg = MixConfig {
-                vocal_gain_db,
-                space_pct: space,
-                target_lufs,
-                duck_db,
-                vocal_rider: !no_vocal_rider,
-                vocal_spectral_match: !no_spectral_match,
-                soft_gate: !no_soft_gate,
-                rider_no_sidechain: false,
-            };
+            let mut cfg = MixConfig::from_preset(preset.into());
+            if let Some(g) = vocal_gain_db {
+                cfg.vocal_gain_db = g;
+            }
+            if let Some(s) = space {
+                cfg.space_pct = Some(s);
+            }
+            if let Some(l) = target_lufs {
+                cfg.target_lufs = Some(l);
+            }
+            if let Some(d) = duck_db {
+                cfg.duck_db = d;
+            }
+            if no_vocal_rider {
+                cfg.vocal_rider = false;
+            }
+            if spectral_match {
+                cfg.vocal_spectral_match = true;
+            }
+            if no_spectral_match {
+                cfg.vocal_spectral_match = false;
+            }
+            if no_soft_gate {
+                cfg.soft_gate = false;
+            }
 
             let (master, report) = mix_track(
                 &vox_a,
@@ -538,10 +599,13 @@ fn main() -> Result<()> {
             protect,
             f0_center,
             f0_floor,
+            preset,
             vocal_gain_db,
             space,
             target_lufs,
             duck_db,
+            spectral_match,
+            no_spectral_match,
             vault: vault_url,
             no_vault,
             stem_model,
@@ -700,16 +764,25 @@ fn main() -> Result<()> {
 
             // Stage 3: Pure-Rust DSP mixing, Vocal Rider & mastering
             eprintln!("shackleford render: [3/3] mixing & mastering ...");
-            let mix_cfg = MixConfig {
-                vocal_gain_db,
-                space_pct: space,
-                target_lufs,
-                duck_db,
-                vocal_rider: true,
-                vocal_spectral_match: true,
-                soft_gate: true,
-                rider_no_sidechain: false,
-            };
+            let mut mix_cfg = MixConfig::from_preset(preset.into());
+            if let Some(g) = vocal_gain_db {
+                mix_cfg.vocal_gain_db = g;
+            }
+            if let Some(s) = space {
+                mix_cfg.space_pct = Some(s);
+            }
+            if let Some(l) = target_lufs {
+                mix_cfg.target_lufs = Some(l);
+            }
+            if let Some(d) = duck_db {
+                mix_cfg.duck_db = d;
+            }
+            if spectral_match {
+                mix_cfg.vocal_spectral_match = true;
+            }
+            if no_spectral_match {
+                mix_cfg.vocal_spectral_match = false;
+            }
             let (master, mix_rep) = mix_track(
                 &conv_vocal,
                 &inst_stem,
