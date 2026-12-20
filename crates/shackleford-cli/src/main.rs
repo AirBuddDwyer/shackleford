@@ -31,6 +31,26 @@ fn default_stem_model_toml() -> PathBuf {
         .join("Work/shackleford/models/mdx23c_instvoc_hq2.toml")
 }
 
+fn default_karaoke_model_toml() -> PathBuf {
+    if let Ok(p) = std::env::var("SHACKLEFORD_KARAOKE_MODEL") {
+        return PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let cand = anc.join("models/uvr_mdxnet_kara_2.toml");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    let cwd = PathBuf::from("models/uvr_mdxnet_kara_2.toml");
+    if cwd.is_file() {
+        return cwd;
+    }
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join("Work/shackleford/models/uvr_mdxnet_kara_2.toml")
+}
+
 #[derive(Parser)]
 #[command(name = "shackleford", about = "Rusty Shackleford — native Rust GPU stemmer, RVC engine, pure-Rust DSP mixer & Strickland vault client")]
 struct Cli {
@@ -365,6 +385,14 @@ enum Command {
         #[arg(long)]
         stem_model: Option<PathBuf>,
 
+        /// Split vocals into lead + stereo backing/adlibs via UVR_MDXNET_KARA_2 (converts lead only, keeps stereo adlibs)
+        #[arg(long)]
+        split_backing: bool,
+
+        /// Karaoke lead/backing model manifest TOML path (default: auto-resolved models/uvr_mdxnet_kara_2.toml)
+        #[arg(long)]
+        karaoke_model: Option<PathBuf>,
+
         /// RVC ONNX models directory (default: auto-resolved models/rvc)
         #[arg(long)]
         rvc_models_dir: Option<PathBuf>,
@@ -609,6 +637,8 @@ fn main() -> Result<()> {
             vault: vault_url,
             no_vault,
             stem_model,
+            split_backing,
+            karaoke_model,
             rvc_models_dir,
             keep_stems,
             cpu,
@@ -623,6 +653,7 @@ fn main() -> Result<()> {
                 }
             }
             let stem_model = stem_model.unwrap_or_else(default_stem_model_toml);
+            let karaoke_model = karaoke_model.unwrap_or_else(default_karaoke_model_toml);
             let rvc_models_dir = rvc_models_dir.unwrap_or_else(default_rvc_models_dir);
             let base = input
                 .file_stem()
@@ -644,8 +675,15 @@ fn main() -> Result<()> {
                 }
             };
 
-            let (vocals_stem, inst_stem, stem_source) = {
-                let mut fetched: Option<(StereoAudio, StereoAudio, String)> = None;
+            let (vocals_stem, inst_stem, mut lead_opt, mut backing_opt, vault_sha, stem_source) = {
+                let mut fetched: Option<(
+                    StereoAudio,
+                    StereoAudio,
+                    Option<StereoAudio>,
+                    Option<StereoAudio>,
+                    String,
+                    String,
+                )> = None;
                 if !no_vault {
                     let fp_hex = format!("{:016x}", fingerprint_audio(&orig_audio));
                     let dur_ms = (orig_audio.duration_secs() * 1000.0).round() as i64;
@@ -658,6 +696,7 @@ fn main() -> Result<()> {
                                 .filter(|r| r.hit)
                         });
                     if let Some(found) = hit {
+                        let matched_sha = found.sha256.clone().unwrap_or_else(|| sha.clone());
                         if let Some(stems) = found.stems {
                             if let (Some(v_rel), Some(i_rel)) = (stems.get("vocals"), stems.get("instrumental")) {
                                 let t_dl = Instant::now();
@@ -665,14 +704,30 @@ fn main() -> Result<()> {
                                 let i_path = work_dir.join(format!("{base}_(Instrumental).flac"));
                                 vault::download_blob(&vault_url, v_rel, &v_path)?;
                                 vault::download_blob(&vault_url, i_rel, &i_path)?;
+                                let mut l_aud = None;
+                                let mut b_aud = None;
+                                if split_backing {
+                                    if let (Some(l_rel), Some(b_rel)) = (stems.get("lead"), stems.get("backing")) {
+                                        let l_path = work_dir.join(format!("{base}_(Lead).flac"));
+                                        let b_path = work_dir.join(format!("{base}_(Backing).flac"));
+                                        vault::download_blob(&vault_url, l_rel, &l_path)?;
+                                        vault::download_blob(&vault_url, b_rel, &b_path)?;
+                                        l_aud = Some(decode_stereo(&l_path, 44100)?);
+                                        b_aud = Some(decode_stereo(&b_path, 44100)?);
+                                    }
+                                }
                                 eprintln!(
-                                    "shackleford render: [1/3] Strickland vault HIT ({}) in {:.2}s (0s GPU)",
+                                    "shackleford render: [1/3] Strickland vault HIT ({}{}) in {:.2}s (0s GPU)",
                                     found.match_kind.as_deref().unwrap_or("?"),
+                                    if l_aud.is_some() { " + lead/backing" } else { "" },
                                     t_dl.elapsed().as_secs_f64()
                                 );
                                 fetched = Some((
                                     decode_stereo(&v_path, 44100)?,
                                     decode_stereo(&i_path, 44100)?,
+                                    l_aud,
+                                    b_aud,
+                                    matched_sha,
                                     "strickland-vault".to_string(),
                                 ));
                             }
@@ -683,7 +738,7 @@ fn main() -> Result<()> {
                 if let Some(f) = fetched {
                     f
                 } else {
-                    // Scope Stemmer so MDX23C CUDA session is DROPPED before RVC loads!
+                    // Scope Stemmer so MDX23C CUDA session is DROPPED before karaoke/RVC loads!
                     let (v_audio, i_audio, model_name, elapsed, prov) = {
                         eprintln!("shackleford render: [1/3] stemming locally on GPU ...");
                         let mut stemmer = Stemmer::load(&stem_model, cpu, None)?;
@@ -729,9 +784,55 @@ fn main() -> Result<()> {
                             eprintln!("  cached new stems in Strickland vault ({vault_url})");
                         }
                     }
-                    (v_audio, i_audio, format!("local-{prov} ({elapsed:.1}s)"))
+                    (v_audio, i_audio, None, None, sha.clone(), format!("local-{prov} ({elapsed:.1}s)"))
                 }
             };
+
+            // Stage 1b (optional): Lazy on-demand karaoke split (`UVR_MDXNET_KARA_2.onnx`) + cache back to Strickland
+            if split_backing && (lead_opt.is_none() || backing_opt.is_none()) {
+                let (l_aud, b_aud) = {
+                    eprintln!("shackleford render: [1b] splitting lead & stereo backing/adlibs (UVR_MDXNET_KARA_2) ...");
+                    let mut kara = Stemmer::load(&karaoke_model, cpu, None)?;
+                    let res = kara.separate(&vocals_stem, None, None, |done, total| {
+                        eprint!("\r  karaoke chunk {done}/{total}");
+                        let _ = io::stderr().flush();
+                    })?;
+                    eprintln!(
+                        "\r  karaoke split {} chunks in {:.2}s on {}",
+                        res.chunks, res.elapsed_secs, res.provider
+                    );
+                    let mut lead = None;
+                    let mut back = None;
+                    for (name, audio) in res.stems {
+                        if name.eq_ignore_ascii_case("lead") {
+                            lead = Some(audio);
+                        } else if name.eq_ignore_ascii_case("backing") {
+                            back = Some(audio);
+                        }
+                    }
+                    (
+                        lead.context("karaoke model did not produce Lead")?,
+                        back.context("karaoke model did not produce Backing")?,
+                    )
+                };
+                if keep_stems.is_some() || !no_vault {
+                    let l_path = work_dir.join(format!("{base}_(Lead).flac"));
+                    let b_path = work_dir.join(format!("{base}_(Backing).flac"));
+                    write_flac(&l_path, &l_aud, 16)?;
+                    write_flac(&b_path, &b_aud, 16)?;
+                    if !no_vault {
+                        if vault::upload_blob(&vault_url, &vault_sha, "lead.flac", &l_path).is_ok()
+                            && vault::upload_blob(&vault_url, &vault_sha, "backing.flac", &b_path).is_ok()
+                        {
+                            eprintln!("  cached lead+backing in Strickland vault ({vault_url})");
+                        }
+                    }
+                }
+                lead_opt = Some(l_aud);
+                backing_opt = Some(b_aud);
+            }
+
+            let target_vocal_stem = lead_opt.as_ref().unwrap_or(&vocals_stem);
 
             // Stage 2: Native Rust RVC voice conversion
             let resolved = resolve_voice(&voice, &rvc_models_dir, index.as_deref())?;
@@ -747,7 +848,7 @@ fn main() -> Result<()> {
                 force_cpu: cpu,
                 ..RvcConfig::default()
             };
-            let (conv_vocal, rvc_rep) = convert_vocal(&vocals_stem, &resolved, &rvc_cfg, Some(44100))?;
+            let (conv_vocal, rvc_rep) = convert_vocal(target_vocal_stem, &resolved, &rvc_cfg, Some(44100))?;
             eprintln!(
                 "  RVC done in {:.2}s (rmvpe={:.2}s, hubert={:.2}s, faiss={:.2}s, synth={:.2}s, {})",
                 rvc_rep.total_secs,
@@ -786,8 +887,8 @@ fn main() -> Result<()> {
             let (master, mix_rep) = mix_track(
                 &conv_vocal,
                 &inst_stem,
-                Some(&vocals_stem),
-                None,
+                Some(target_vocal_stem),
+                backing_opt.as_ref(),
                 Some(&orig_audio),
                 &mix_cfg,
             )?;

@@ -15,10 +15,20 @@ use serde::Deserialize;
 use shackleford_audio::StereoAudio;
 use shackleford_audio::stft::StftProcessor;
 
+fn default_input_name() -> String {
+    "spec_in".to_string()
+}
+
+fn default_compensate() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelConfig {
     pub name: String,
     pub onnx: String,
+    #[serde(default = "default_input_name")]
+    pub input_name: String,
     pub sample_rate: u32,
     pub num_channels: usize,
     pub n_fft: usize,
@@ -26,9 +36,15 @@ pub struct ModelConfig {
     pub dim_f: usize,
     pub dim_t: usize,
     pub default_overlap: usize,
+    #[serde(default = "default_compensate")]
+    pub compensate: f32,
     pub stems: Vec<String>,
     #[serde(default)]
     pub subtract_instrumental: bool,
+    /// Single-stem MDX-Net mode (e.g. `UVR_MDXNET_KARA_2.onnx`): ONNX outputs 1 stem (`[1, 4, F, T]`),
+    /// scaled by `compensate`, and `stems[1]` is derived as `mix - stems[0]`.
+    #[serde(default)]
+    pub single_stem_subtract: bool,
 }
 
 #[derive(Debug)]
@@ -150,14 +166,16 @@ impl Stemmer {
         padded_r[left_pad..left_pad + mix_len].copy_from_slice(&mix.channels[1]);
 
         let num_chunks = (padded_len - chunk_size) / hop_size + 1;
-        let num_stems = self.config.stems.len();
-        let mut acc: Vec<[Vec<f32>; 2]> = (0..num_stems)
+        let single_stem = self.config.single_stem_subtract;
+        let out_stems = if single_stem { 1 } else { self.config.stems.len() };
+        let mut acc: Vec<[Vec<f32>; 2]> = (0..out_stems)
             .map(|_| [vec![0.0f32; padded_len], vec![0.0f32; padded_len]])
             .collect();
 
         let dim_f = self.config.dim_f;
         let dim_t = self.config.dim_t;
         let stem_plane = 4 * dim_f * dim_t;
+        let in_name = self.config.input_name.as_str();
 
         for c in 0..num_chunks {
             let start = c * hop_size;
@@ -168,18 +186,18 @@ impl Stemmer {
             let input_arr = Array4::from_shape_vec((1, 4, dim_f, dim_t), spec_flat)
                 .context("shape input spectrogram")?;
             let input_tensor = TensorRef::from_array_view(input_arr.view())?;
-            let outputs = self.session.run(ort::inputs!["spec_in" => input_tensor])?;
+            let outputs = self.session.run(ort::inputs![in_name => input_tensor])?;
             let (_, out_slice) = outputs[0].try_extract_tensor::<f32>()?;
 
-            if out_slice.len() != num_stems * stem_plane {
+            if out_slice.len() != out_stems * stem_plane {
                 bail!(
                     "unexpected output tensor size: got {}, expected {}",
                     out_slice.len(),
-                    num_stems * stem_plane
+                    out_stems * stem_plane
                 );
             }
 
-            for s in 0..num_stems {
+            for s in 0..out_stems {
                 let s_spec = &out_slice[s * stem_plane..(s + 1) * stem_plane];
                 let [wl, wr] = self.stft.inverse_stereo(s_spec);
                 let [acc_l, acc_r] = &mut acc[s];
@@ -193,19 +211,33 @@ impl Stemmer {
             on_progress(c + 1, num_chunks);
         }
 
-        let inv_ov = 1.0f32 / overlap as f32;
-        let mut stems: Vec<(String, StereoAudio)> = Vec::with_capacity(num_stems);
-        for (s, name) in self.config.stems.iter().enumerate() {
+        let scale = self.config.compensate / overlap as f32;
+        let mut stems: Vec<(String, StereoAudio)> = Vec::with_capacity(self.config.stems.len());
+        for s in 0..out_stems {
             let mut l = Vec::with_capacity(mix_len);
             let mut r = Vec::with_capacity(mix_len);
             for i in 0..mix_len {
-                l.push(acc[s][0][left_pad + i] * inv_ov);
-                r.push(acc[s][1][left_pad + i] * inv_ov);
+                l.push(acc[s][0][left_pad + i] * scale);
+                r.push(acc[s][1][left_pad + i] * scale);
             }
             stems.push((
-                name.clone(),
+                self.config.stems[s].clone(),
                 StereoAudio {
                     channels: [l, r],
+                    sample_rate: self.config.sample_rate,
+                },
+            ));
+        }
+
+        if single_stem && self.config.stems.len() >= 2 {
+            let p_l = &stems[0].1.channels[0];
+            let p_r = &stems[0].1.channels[1];
+            let sec_l: Vec<f32> = mix.channels[0].iter().zip(p_l).map(|(m, p)| m - p).collect();
+            let sec_r: Vec<f32> = mix.channels[1].iter().zip(p_r).map(|(m, p)| m - p).collect();
+            stems.push((
+                self.config.stems[1].clone(),
+                StereoAudio {
+                    channels: [sec_l, sec_r],
                     sample_rate: self.config.sample_rate,
                 },
             ));

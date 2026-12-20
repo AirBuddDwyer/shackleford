@@ -1,0 +1,13 @@
+name = "UVR-MDX-NET Karaoke 2"
+onnx = "UVR_MDXNET_KARA_2.onnx"
+input_name = "input"
+sample_rate = 44100
+num_channels = 2
+n_fft = 5120
+hop_length = 1024
+dim_f = 2048
+dim_t = 256
+default_overlap = 4
+compensate = 1.065
+stems = ["Backing", "Lead"]
+single_stem_subtract = true

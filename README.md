@@ -67,9 +67,11 @@ Note: `tools/export_rvc.py` patches `MultiHeadAttention.attention` in-memory dur
 ```bash
 # One-command full cover (Strickland vault -> RVC -> DSP -> 320 kbps MP3)
 # Presets: natural (default), rnb / hiphop, pop, cartoon
+# Add --split-backing to run UVR_MDXNET_KARA_2 on vocals (keeps stereo adlibs & harmonies intact)
 shackleford render song.flac \
   --voice "Donald Duck (SirLucas9090 Nash)" \
   --preset natural \
+  --split-backing \
   --f0-up-key -4 \
   --index-rate 0.80 \
   --output cover.mp3

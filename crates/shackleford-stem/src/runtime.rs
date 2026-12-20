@@ -97,16 +97,28 @@ pub fn init_ort_runtime(use_cuda: bool) -> Result<PathBuf> {
 
 pub fn resolve_model_path(toml_path: &Path, onnx_rel: &str) -> Result<PathBuf> {
     let p = Path::new(onnx_rel);
-    let resolved = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        toml_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(p)
-    };
-    if !resolved.is_file() {
-        bail!("ONNX model file not found: {}", resolved.display());
+    if p.is_absolute() && p.is_file() {
+        return Ok(p.to_path_buf());
     }
-    Ok(resolved)
+    let beside = toml_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(p);
+    if beside.is_file() {
+        return Ok(beside);
+    }
+    // Fallback search in standard local UVR5 / Hankifier model caches
+    if let (Ok(home), Some(fname)) = (std::env::var("HOME"), p.file_name()) {
+        let h = PathBuf::from(home);
+        for dir in [
+            h.join(".cache/hankifier/separator-models"),
+            h.join(".local/share/ultimatevocalremovergui/models/MDX_Net_Models"),
+        ] {
+            let cand = dir.join(fname);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    bail!("ONNX model file not found: {}", beside.display());
 }
